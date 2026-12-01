@@ -15,13 +15,18 @@ struct bridger_flow {
 	uint64_t avg_packets;
 	uint64_t cur_packets;
 	uint64_t offload_packets;
+	uint64_t stall_packets;
 	int idle;
+	int stall;
+	int stall_limit;
 
 	int offload_ifindex;
 
 	struct fdb_entry *fdb_in, *fdb_out;
 	struct list_head fdb_in_list, fdb_out_list;
 };
+
+extern unsigned int bridger_flow_offload_restarts;
 
 int bridger_flow_init(void);
 void bridger_flow_delete(struct bridger_flow *flow);

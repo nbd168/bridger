@@ -9,7 +9,17 @@
 #include <linux/neighbour.h>
 #include "bridger.h"
 
+/*
+ * A flow whose hardware offload counter stays put while the BPF fast path
+ * keeps forwarding it in software has lost its hardware state. Re-add its
+ * offload filter, backing off for a filter that never takes effect.
+ */
+#define BRIDGER_STALL_PACKETS	1000
+#define BRIDGER_STALL_MIN	3
+#define BRIDGER_STALL_MAX	60
+
 static struct uloop_timeout flow_update_timer;
+unsigned int bridger_flow_offload_restarts;
 
 static int flow_key_cmp(const void *k1, const void *k2, void *ptr)
 {
@@ -255,6 +265,39 @@ void bridger_check_pending_flow(struct bridger_flow_key *key,
 }
 
 static void
+bridger_flow_check_stall(struct bridger_flow *flow, uint64_t sw_packets)
+{
+	if (!flow->offload_ifindex)
+		return;
+
+	if (flow->offload_packets != flow->stall_packets) {
+		flow->stall_packets = flow->offload_packets;
+		flow->stall_limit = BRIDGER_STALL_MIN;
+		flow->stall = 0;
+		return;
+	}
+
+	if (sw_packets < BRIDGER_STALL_PACKETS) {
+		flow->stall = 0;
+		return;
+	}
+
+	if (!flow->stall_limit)
+		flow->stall_limit = BRIDGER_STALL_MIN;
+
+	if (++flow->stall < flow->stall_limit)
+		return;
+
+	flow_debug_msg(flow, "Restart stalled offload of");
+	bridger_flow_offload_restarts++;
+	bridger_nl_flow_offload_add(flow);
+	flow->stall_packets = flow->offload_packets;
+	flow->stall = 0;
+	if (flow->stall_limit < BRIDGER_STALL_MAX)
+		flow->stall_limit *= 2;
+}
+
+static void
 bridger_flow_update_cb(struct uloop_timeout *timeout)
 {
 	struct bridger_flow *flow, *tmp;
@@ -272,9 +315,12 @@ bridger_flow_update_cb(struct uloop_timeout *timeout)
 	}
 
 	avl_for_each_element_safe(&flows, flow, node, tmp) {
+		uint64_t sw_packets = flow->offload.packets;
+
 		avl_delete(&sorted_flows, &flow->sort_node);
 		bridger_bpf_flow_update(flow);
 		bridger_nl_flow_offload_update(flow);
+		sw_packets = flow->offload.packets - sw_packets;
 		bridger_ewma(&flow->avg_packets, flow->cur_packets);
 		avl_insert(&sorted_flows, &flow->sort_node);
 
@@ -292,6 +338,7 @@ bridger_flow_update_cb(struct uloop_timeout *timeout)
 		if (flow->idle)
 			continue;
 
+		bridger_flow_check_stall(flow, sw_packets);
 		bridger_nl_fdb_refresh(flow->fdb_in);
 	}
 
