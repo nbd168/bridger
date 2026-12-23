@@ -764,8 +764,36 @@ static uint32_t bridger_nl_flow_handle(struct bridger_flow *flow)
 	return (uint32_t)((uintptr_t)flow >> 3);
 }
 
+/*
+ * A DSA user port of a VLAN filtering bridge receives untagged frames, but
+ * on the conduit the same frames still carry the port's PVID tag behind the
+ * switch tag. Hardware matching on the conduit uses that tag, so a rule
+ * placed there has to name it.
+ */
+static uint16_t
+bridger_nl_offload_match_vlan(struct bridger_flow *flow, struct device *dev)
+{
+	struct device *in = flow->fdb_in->dev;
+	struct bridge *br = device_get_br(in);
+
+	if (flow->key.vlan & BRIDGER_VLAN_PRESENT)
+		return flow->key.vlan;
+
+	if (dev == in || !in->phys_switch_id_len)
+		return flow->key.vlan;
+
+	if (!br || !br->vlan_enabled || br->vlan_proto != ETH_P_8021Q)
+		return flow->key.vlan;
+
+	if (in->pvid <= 0 || in->pvid > BRIDGER_VLAN_ID)
+		return flow->key.vlan;
+
+	return BRIDGER_VLAN_PRESENT | in->pvid;
+}
+
 static struct nl_msg *
-bridger_nl_flow_offload_msg(struct bridger_flow *flow, int ifindex, int cmd)
+bridger_nl_flow_offload_msg(struct bridger_flow *flow, uint16_t vlan,
+			    int ifindex, int cmd)
 {
 	struct tcmsg tcmsg = {
 		.tcm_parent = TC_H_MAKE(TC_H_CLSACT, TC_H_MIN_INGRESS),
@@ -777,8 +805,8 @@ bridger_nl_flow_offload_msg(struct bridger_flow *flow, int ifindex, int cmd)
 	unsigned int prio, proto;
 	struct nl_msg *msg;
 
-	prio = bridger_nl_offload_prio(flow->key.vlan);
-	proto = bridger_vlan_proto(flow->key.vlan);
+	prio = bridger_nl_offload_prio(vlan);
+	proto = bridger_vlan_proto(vlan);
 	tcmsg.tcm_info = TC_H_MAKE(prio << 16, proto);
 
 	if (cmd == RTM_NEWTFILTER)
@@ -792,7 +820,8 @@ bridger_nl_flow_offload_msg(struct bridger_flow *flow, int ifindex, int cmd)
 }
 
 static int
-__bridger_nl_flow_offload_add(struct bridger_flow *flow, struct device *dev)
+__bridger_nl_flow_offload_add(struct bridger_flow *flow, struct device *dev,
+			      uint16_t vlan)
 {
 	uint8_t mask[ETH_ALEN] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
 	static const struct nla_bitfield32 hw_stats = {
@@ -812,26 +841,26 @@ __bridger_nl_flow_offload_add(struct bridger_flow *flow, struct device *dev)
 	bridger_nl_device_prepare(dev);
 
 	ifindex = device_ifindex(dev);
-	proto = bridger_vlan_proto(flow->key.vlan);
-	msg = bridger_nl_flow_offload_msg(flow, ifindex, RTM_NEWTFILTER);
+	proto = bridger_vlan_proto(vlan);
+	msg = bridger_nl_flow_offload_msg(flow, vlan, ifindex, RTM_NEWTFILTER);
 
 	opts = nla_nest_start(msg, TCA_OPTIONS);
 
 	nla_put_u32(msg, TCA_FLOWER_FLAGS, TCA_CLS_FLAGS_SKIP_SW);
 	nla_put_string(msg, TCA_FLOWER_INDEV, dev->ifname);
-	if (flow->key.vlan & BRIDGER_VLAN_PRESENT)
-		nla_put_u16(msg, TCA_FLOWER_KEY_VLAN_ID, flow->key.vlan & BRIDGER_VLAN_ID);
+	if (vlan & BRIDGER_VLAN_PRESENT)
+		nla_put_u16(msg, TCA_FLOWER_KEY_VLAN_ID, vlan & BRIDGER_VLAN_ID);
 	nla_put(msg, TCA_FLOWER_KEY_ETH_SRC, ETH_ALEN, flow->key.src);
 	nla_put(msg, TCA_FLOWER_KEY_ETH_SRC_MASK, ETH_ALEN, mask);
 	nla_put(msg, TCA_FLOWER_KEY_ETH_DST, ETH_ALEN, flow->key.dest);
 	nla_put(msg, TCA_FLOWER_KEY_ETH_DST_MASK, ETH_ALEN, mask);
-	if (flow->key.vlan & BRIDGER_VLAN_PRESENT)
+	if (vlan & BRIDGER_VLAN_PRESENT)
 		nla_put_u16(msg, TCA_FLOWER_KEY_ETH_TYPE, proto);
 
 	acts = nla_nest_start(msg, TCA_FLOWER_ACT);
 
-	if (flow->key.vlan != flow->offload.vlan) {
-		if (flow->key.vlan & BRIDGER_VLAN_PRESENT) {
+	if (vlan != flow->offload.vlan) {
+		if (vlan & BRIDGER_VLAN_PRESENT) {
 			static const struct tc_vlan tcv = {
 				.action = TC_ACT_PIPE,
 				.v_action = TCA_VLAN_ACT_POP,
@@ -889,6 +918,7 @@ int bridger_nl_flow_offload_add(struct bridger_flow *flow)
 {
 	struct device *dev;
 	unsigned int i;
+	uint16_t vlan = 0;
 	int ifindex;
 	int ret = -1;
 
@@ -907,8 +937,10 @@ int bridger_nl_flow_offload_add(struct bridger_flow *flow)
 	for (i = device_offload_chain_len(flow->fdb_in->dev); i > 0; i--) {
 		dev = device_offload_chain_get(flow->fdb_in->dev, i - 1);
 		ifindex = device_ifindex(dev);
-		ret = __bridger_nl_flow_offload_add(flow, dev);
-		D("Add flow on %s: %s\n", dev->ifname,
+		vlan = bridger_nl_offload_match_vlan(flow, dev);
+		ret = __bridger_nl_flow_offload_add(flow, dev, vlan);
+		D("Add flow on %s match vlan=%d: %s\n", dev->ifname,
+		  vlan & BRIDGER_VLAN_ID,
 		  ret ? nl_geterror(ret) : "Success");
 		if (!ret)
 			break;
@@ -918,6 +950,7 @@ int bridger_nl_flow_offload_add(struct bridger_flow *flow)
 		return ret;
 
 	flow->offload_ifindex = ifindex;
+	flow->offload_match_vlan = vlan;
 	flow->offload_node.key = (void *)(uintptr_t)bridger_nl_flow_handle(flow);
 	avl_insert(&offload_flows, &flow->offload_node);
 
@@ -969,7 +1002,8 @@ void bridger_nl_flow_offload_del(struct bridger_flow *flow)
 
 	avl_delete(&offload_flows, &flow->offload_node);
 	flow->offload_ifindex = 0;
-	msg = bridger_nl_flow_offload_msg(flow, ifindex, RTM_DELTFILTER);
+	msg = bridger_nl_flow_offload_msg(flow, flow->offload_match_vlan,
+					  ifindex, RTM_DELTFILTER);
 	nl_send_auto_complete(cmd_sock, msg);
 	nlmsg_free(msg);
 

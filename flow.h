@@ -18,6 +18,7 @@ struct bridger_flow {
 	int idle;
 
 	int offload_ifindex;
+	uint16_t offload_match_vlan;
 
 	struct fdb_entry *fdb_in, *fdb_out;
 	struct list_head fdb_in_list, fdb_out_list;
