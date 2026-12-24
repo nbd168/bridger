@@ -224,6 +224,7 @@ int bridger_bpf_init(void)
 		for (i = 0; i < g.gl_pathc; i++)
 			unlink(g.gl_pathv[i]);
 	}
+	globfree(&g);
 
 	libbpf_set_print(bridger_bpf_pr);
 
